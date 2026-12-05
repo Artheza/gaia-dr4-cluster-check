@@ -1,0 +1,15 @@
+name,verdict_mcs5,n_mcs5,verdict_mcs10,n_mcs10,verdict_mcs20,n_mcs20,robust
+Blanco_1,uncertain,30,confirmed,20,confirmed,20,False
+NGC_2516,uncertain,8,confirmed,1039,not recovered,0,False
+HSC_181,confirmed,45,confirmed,45,confirmed,45,True
+HSC_1399,confirmed,15,confirmed,15,not recovered,0,False
+HSC_467,confirmed,21,confirmed,21,confirmed,21,True
+HSC_1441,confirmed,21,confirmed,21,confirmed,21,True
+HSC_1539,confirmed,28,confirmed,28,confirmed,28,True
+HSC_1635,confirmed,25,confirmed,25,confirmed,25,True
+HSC_2507,confirmed,14,confirmed,14,not recovered,0,False
+HSC_1134,confirmed,14,confirmed,14,uncertain,102,False
+HSC_1039,confirmed,12,confirmed,12,not recovered,0,False
+HSC_564,confirmed,13,confirmed,13,not recovered,0,False
+HSC_1446,confirmed,17,confirmed,17,not recovered,0,False
+HSC_1649,confirmed,13,confirmed,13,not recovered,0,False

@@ -136,6 +136,42 @@ def tile_centers(ra: float, dec: float, radius: float, tile_r: float | None = No
     return tiles
 
 
+N_WORKERS = 4    # parallel tile queries; 3-4 is polite to a public archive
+
+
+def query_tiles(table: str, columns: list[str], tiles, plx_min: float, plx_max: float,
+                g_max: float) -> pd.DataFrame:
+    """Download several tiles in parallel (one archive client per thread) and merge them."""
+    from concurrent.futures import ThreadPoolExecutor
+    from astroquery.gaia import GaiaClass
+
+    def one(tile):
+        client = GaiaClass()
+        client.ROW_LIMIT = -1
+        return query_cone(client, build_cone_query(table, columns, *tile, plx_min, plx_max, g_max))
+
+    with ThreadPoolExecutor(N_WORKERS) as pool:
+        parts = list(pool.map(one, tiles))
+    return pd.concat(parts, ignore_index=True).drop_duplicates("source_id")
+
+
+def shifted_null_row(row: pd.Series, shift_deg: float = 3.0, sign: int = 1) -> pd.Series:
+    """A fake catalogue entry for the false-positive test.
+
+    Same proper motion, parallax and size as the real cluster, but moved `shift_deg` along galactic
+    longitude (same latitude, so a similar field density). The pipeline should NOT find a cluster
+    there; every "confirmed" verdict at a null position is a false positive.
+    """
+    c = SkyCoord(row["ra"] * u.deg, row["dec"] * u.deg).galactic
+    b = c.b.deg
+    new = SkyCoord(l=(c.l.deg + sign * shift_deg / max(np.cos(np.deg2rad(b)), 0.2)) * u.deg,
+                   b=b * u.deg, frame="galactic").icrs
+    out = row.copy()
+    out["ra"], out["dec"] = new.ra.deg, new.dec.deg
+    out["name"] = f"null_{row['name']}"
+    return out
+
+
 def query_cone(gaia, adql: str) -> pd.DataFrame:
     """Run an asynchronous ADQL job and return a pandas DataFrame with lower-case columns."""
     job = retry(gaia.launch_job_async, adql, dump_to_file=False, verbose=False)
@@ -164,8 +200,11 @@ def clean_sample(df: pd.DataFrame, ra0: float, dec0: float) -> pd.DataFrame:
 def run_hdbscan(df: pd.DataFrame, min_cluster_size: int = 10, min_samples: int = 10) -> np.ndarray:
     """HDBSCAN on robust-scaled (xi, eta, pmra, pmdec, parallax). Returns labels and probabilities."""
     X = RobustScaler().fit_transform(df[["xi", "eta", "pmra", "pmdec", "parallax"]])
+    # "leaf" selection, as in Hunt & Reffert (2023). The default "excess of mass" selection merged
+    # small clusters into their parent group or not depending on min_cluster_size, so verdicts
+    # flipped with the setting; with "leaf" they are stable (see the robustness test).
     model = HDBSCAN(min_cluster_size=min_cluster_size, min_samples=min_samples,
-                    cluster_selection_method="eom", copy=True)
+                    cluster_selection_method="leaf", copy=True)
     model.fit(X)
     return model.labels_, model.probabilities_
 
@@ -187,6 +226,19 @@ def pick_target_group(df: pd.DataFrame, labels: np.ndarray, pm_ref, plx_ref, pm_
     # Above 1 the group is more than one tolerance away (e.g. > 0.5 mas in parallax): in tests on
     # real DR4 data such matches were always a slice of the field, not the catalogued cluster.
     return (best, best_d) if best_d < 1.0 else (-1, best_d)
+
+
+def centring(members: pd.DataFrame, radius: float) -> tuple[float, float]:
+    """How well the members sit on the catalogue position, as fractions of the cone radius.
+
+    Returns (centroid offset / radius, median member distance from centre / radius). The
+    false-positive test showed why this matters: at shifted, empty positions HDBSCAN sometimes
+    finds a *different* real co-moving group at the edge of the cone, or a loose association
+    spread over the whole cone. Members spread uniformly over the cone have a median radius of
+    about 0.71 of the cone radius.
+    """
+    off = np.hypot(members["xi"].mean(), members["eta"].mean()) / radius
+    return float(off), float(np.median(members["r_deg"]) / radius)
 
 
 def cmd_width(members: pd.DataFrame) -> float:
@@ -224,6 +276,9 @@ class ClusterResult:
     cmd_width_mag: float = np.nan
     overlap_with_catalogue: float = np.nan
     match_distance: float = np.nan
+    cone_radius_deg: float = np.nan
+    centre_offset_frac: float = np.nan
+    member_r50_frac: float = np.nan
     catalogue_n: float = np.nan
     catalogue_plx: float = np.nan
     gaia_table: str = ""
@@ -233,8 +288,10 @@ class ClusterResult:
 def judge(res: ClusterResult) -> str:
     """Simple, transparent rules. Edit the thresholds and re-run; they are not sacred.
 
-    confirmed     : at least 12 members with p > 0.5, a narrow CMD (< 0.35 mag) and a velocity
-                    dispersion below 3 km/s (plausible for a bound open cluster)
+    confirmed     : at least 12 members with p > 0.5, a narrow CMD (< 0.35 mag), a velocity
+                    dispersion below 3 km/s (plausible for a bound open cluster), and members
+                    centred on the catalogue position (offset < 0.25 and median radius < 0.5 of
+                    the cone radius)
     uncertain     : recovered, but fails one of those tests
     not recovered : HDBSCAN finds no group near the catalogue astrometry
     """
@@ -242,7 +299,10 @@ def judge(res: ClusterResult) -> str:
         return "not recovered"
     tests = [res.n_members_p50 >= 12,
              np.isfinite(res.cmd_width_mag) and res.cmd_width_mag < 0.35,
-             np.isfinite(res.pm_disp_kms) and res.pm_disp_kms < 3.0]
+             np.isfinite(res.pm_disp_kms) and res.pm_disp_kms < 3.0,
+             # centred on the catalogue position and concentrated (see centring())
+             np.isfinite(res.centre_offset_frac) and res.centre_offset_frac < 0.25,
+             np.isfinite(res.member_r50_frac) and res.member_r50_frac < 0.5]
     return "confirmed" if all(tests) else "uncertain"
 
 
@@ -251,20 +311,16 @@ def analyse_cluster(gaia, table: str, columns: list[str], row: pd.Series, cat_me
     """Run the full pipeline for one catalogue row. Returns (ClusterResult, cleaned DataFrame)."""
     res = ClusterResult(name=row["name"], gaia_table=table,
                         catalogue_n=row.get("n_cat", np.nan), catalogue_plx=row["plx"])
-    # Search radius: 3x the catalogue half-number radius, between 0.3 and 1.2 deg. Large enough to
+    # Search radius: 3x the catalogue half-number radius, between 0.3 and 1.0 deg. Large enough to
     # see the cluster against its surroundings, small enough for the archive to answer quickly.
-    radius = float(np.clip(3 * row["r50_deg"], 0.3, 1.2))
+    radius = float(np.clip(3 * row["r50_deg"], 0.3, 1.0))
     # Parallax window: +-1 mas, but at least +-30 % for nearby clusters
     half = max(1.0, 0.3 * row["plx"])
     if cache_file is not None and Path(cache_file).exists():
         raw = pd.read_csv(cache_file)
     else:
-        parts = []
-        for (tra, tdec, tr) in tile_centers(row["ra"], row["dec"], radius):
-            q = build_cone_query(table, columns, tra, tdec, tr,
-                                 max(row["plx"] - half, 0.05), row["plx"] + half, g_max)
-            parts.append(query_cone(gaia, q))
-        raw = pd.concat(parts, ignore_index=True).drop_duplicates("source_id")
+        raw = query_tiles(table, columns, tile_centers(row["ra"], row["dec"], radius),
+                          max(row["plx"] - half, 0.05), row["plx"] + half, g_max)
         if cache_file is not None:
             raw.to_csv(cache_file, index=False)
     df = clean_sample(raw, row["ra"], row["dec"])
@@ -275,7 +331,7 @@ def analyse_cluster(gaia, table: str, columns: list[str], row: pd.Series, cat_me
         res.notes.append("too few stars in the cone")
         return res, df
 
-    labels, prob = run_hdbscan(df, min_cluster_size=min_cluster_size, min_samples=min_cluster_size)
+    labels, prob = run_hdbscan(df, min_cluster_size=min_cluster_size, min_samples=10)
     lab, dist = pick_target_group(df, labels, (row["pmra"], row["pmdec"]), row["plx"])
     res.match_distance = float(dist)
     df["member"] = labels == lab if lab >= 0 else False
@@ -305,6 +361,8 @@ def analyse_cluster(gaia, table: str, columns: list[str], row: pd.Series, cat_me
     pm_err = np.median(np.hypot(mem["pmra_error"], mem["pmdec_error"])) / np.sqrt(2)
     res.pm_disp_kms = 4.74047 * np.sqrt(max(pm_sc**2 - pm_err**2, 0)) / res.parallax
     res.cmd_width_mag = cmd_width(mem)
+    res.cone_radius_deg = radius
+    res.centre_offset_frac, res.member_r50_frac = centring(mem, radius)
     if cat_members:
         res.overlap_with_catalogue = len(set(mem["source_id"]) & cat_members) / len(cat_members)
     res.verdict = judge(res)
